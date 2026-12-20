@@ -1,3 +1,4 @@
+#include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/logging/log.h>
 
@@ -8,15 +9,68 @@ extern "C"
 #include <zboss_api.h>
 #include <zcl/zb_zcl_on_off.h>
 #include <zigbee/zigbee_error_handler.h>
+#include <zb_nrf_platform.h>
 #ifdef __cplusplus
 }
 #endif
 
 #include "types.hpp"
 #include "types_on_off.hpp"
-#include "types_button_handler.hpp"
 
-LOG_MODULE_REGISTER(on_off, LOG_LEVEL_DBG);
+LOG_MODULE_REGISTER(on_off, LOG_LEVEL_INF);
+
+// ---------------------------------------------------------------
+// Reglages a verifier sur le thermostat
+// ---------------------------------------------------------------
+#define APPUI_MS 150          // duree d'un appui
+#define PAUSE_MS 400          // pause entre deux appuis
+#define ECRAN_ALLUME_MS 5000  // l'ecran reste allume combien de temps apres un appui ?
+#define POLL_MS 2000          // le module releve ses messages toutes les 2 s
+
+namespace
+{
+    K_THREAD_STACK_DEFINE(pulse_stack, 1024);
+    struct k_work_q pulse_q;
+    bool pulse_q_started = false;
+    int64_t last_press_ms = -100000; // commun aux 2 boutons (meme ecran)
+
+    void appui(const struct gpio_dt_spec *pin)
+    {
+        gpio_pin_set_dt(pin, 1);
+        k_msleep(APPUI_MS);
+        gpio_pin_set_dt(pin, 0);
+        last_press_ms = k_uptime_get();
+    }
+
+    // Remet l'etat a OFF (execute dans le contexte de la pile Zigbee)
+    void reset_attr(zb_uint8_t endpoint)
+    {
+        zb_uint8_t off = 0;
+        zb_zcl_set_attr_val(endpoint, ZB_ZCL_CLUSTER_ID_ON_OFF, ZB_ZCL_CLUSTER_SERVER_ROLE,
+                            ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID, &off, ZB_FALSE);
+    }
+
+    // Tourne dans sa propre file : les 2 boutons ne s'appuient jamais en meme temps
+    void pulse_handler(struct k_work *work)
+    {
+        auto *pw = CONTAINER_OF(work, zbhome::components::PulseWork, work);
+
+        while (atomic_get(&pw->pending) > 0)
+        {
+            if (k_uptime_get() - last_press_ms > ECRAN_ALLUME_MS)
+            {
+                appui(pw->pin); // 1er appui : reveille l'ecran seulement
+                k_msleep(PAUSE_MS);
+            }
+            appui(pw->pin);     // appui utile : +/- 0,5 degre
+            atomic_dec(&pw->pending);
+            k_msleep(PAUSE_MS);
+            LOG_INF("Appui fait sur l'endpoint %d", pw->endpoint);
+        }
+
+        zigbee_schedule_callback(reset_attr, pw->endpoint);
+    }
+}
 
 namespace zbhome
 {
@@ -24,47 +78,20 @@ namespace zbhome
     {
         bool OnOff::setup()
         {
-            if (m_button != 0)
+            if (!pulse_q_started)
             {
-                const auto endpoint = getEndpoint();
-                const auto output_pin = m_pin;
-
-                const auto handler = [output_pin, endpoint](uint32_t button_bit, bool newState)
-                {
-                    // Only run this if button is pressed down, not released.
-                    // Otherwise we will be tied to button state.
-                    if (!newState)
-                    {
-                        return;
-                    }
-
-                    // Technically we could get this from `dev_ctx`,
-                    // but we don't import `device.hpp`.
-                    // Also, by calling this function we are not tied
-                    // to any specific way the attributes are defined,
-                    // or even if `dev_ctx` will be renamed.
-                    const zb_zcl_attr_t *attr = zb_zcl_get_attr_desc_a(endpoint,
-                                                                       ZB_ZCL_CLUSTER_ID_ON_OFF,
-                                                                       ZB_ZCL_CLUSTER_SERVER_ROLE,
-                                                                       ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID);
-                    bool current_state = *(bool *)attr->data_p;
-                    // This is for readability only.
-                    bool next_state = !current_state;
-
-                    // This value should be next state, not current.
-                    zb_uint16_t next_state_arg = next_state;
-                    next_state_arg = (endpoint << 1) | next_state_arg;
-
-                    gpio_pin_set_dt(&output_pin, next_state);
-
-                    /* Allocate output buffer and set new state. */
-                    zb_ret_t zb_err_code = zb_buf_get_out_delayed_ext(
-                        OnOff::change_state, next_state_arg, 0);
-                    ZB_ERROR_CHECK(zb_err_code);
-                };
-
-                zbhome::addButtonHandler(m_button, std::move(handler));
+                k_work_queue_start(&pulse_q, pulse_stack, K_THREAD_STACK_SIZEOF(pulse_stack),
+                                   K_PRIO_PREEMPT(10), NULL);
+                zb_zdo_pim_set_long_poll_interval(POLL_MS);
+                pulse_q_started = true;
             }
+
+            gpio_pin_set_dt(&m_pin, 0); // optocoupleur au repos
+
+            m_work.pin = &m_pin;
+            m_work.endpoint = getEndpoint();
+            atomic_set(&m_work.pending, 0);
+            k_work_init(&m_work.work, pulse_handler);
 
             return zbhome::types::Component::setup();
         }
@@ -77,25 +104,14 @@ namespace zbhome
                 return;
             }
 
-            bool value = (bool)setAttrValueParam->values.data8;
-            gpio_pin_set_dt(&m_pin, value);
-        }
-
-        void OnOff::change_state(zb_bufid_t bufid, zb_uint16_t data)
-        {
-            zb_uint8_t state_val = data & 1;
-            const zb_uint8_t endpoint = data >> 1;
-
-            auto status = zb_zcl_set_attr_val(endpoint,
-                                              ZB_ZCL_CLUSTER_ID_ON_OFF,
-                                              ZB_ZCL_CLUSTER_SERVER_ROLE,
-                                              ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID,
-                                              &state_val,
-                                              ZB_FALSE);
-            if (status != 0)
+            // Seul ON declenche un appui ; OFF est ignore
+            if (!(bool)setAttrValueParam->values.data8)
             {
-                LOG_DBG("set attr status: %d", status);
+                return;
             }
+
+            atomic_inc(&m_work.pending);
+            k_work_submit_to_queue(&pulse_q, &m_work.work);
         }
     }
 }

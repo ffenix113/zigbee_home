@@ -1,0 +1,85 @@
+name: Firmware thermostat Aldes
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - thermostat-aldes
+
+env:
+  ZIGBEE_ADD_ON_VERSION: v1.2.1
+  TOOLCHAIN_VERSION: v3.1.1
+  GO_VERSION: "1.24"
+  NRFUTIL_VERSION: "8.1.1"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: go.sum
+
+      - name: Build zigbee_home
+        run: go build -o zigbee_home ./cmd/zigbee_home/; chmod +x ./zigbee_home
+
+      - name: Restore SDK cache
+        id: cache-sdk
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ github.workspace }}/nrfutil
+            ~/.nrfutil/bin
+            ~/ncs/toolchains
+            ~/ncs/zigbee_sdk_${{ env.ZIGBEE_ADD_ON_VERSION }}
+          key: ${{ runner.os }}-zigbee-sdk-${{ env.ZIGBEE_ADD_ON_VERSION }}-nrfutil-${{ env.NRFUTIL_VERSION }}
+
+      - name: Download nrfutil, toolchain and SDK
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        env:
+          BASE_URL: https://files.nordicsemi.com/artifactory/swtools/external/nrfutil/packages/nrfutil
+        run: |
+          wget --progress=dot:mega -O nrfutil.tar.gz ${BASE_URL}/nrfutil-x86_64-unknown-linux-gnu-${NRFUTIL_VERSION}.tar.gz
+          tar -xOf ./nrfutil.tar.gz nrfutil-x86_64-unknown-linux-gnu-${NRFUTIL_VERSION}/data/bin/nrfutil > nrfutil
+          rm ./nrfutil.tar.gz
+          chmod +x nrfutil
+          ./nrfutil install toolchain-manager
+          ./nrfutil toolchain-manager install --ncs-version ${TOOLCHAIN_VERSION}
+          mkdir -p ~/ncs/zigbee_sdk_${ZIGBEE_ADD_ON_VERSION}
+          ./nrfutil toolchain-manager launch --chdir ~/ncs/zigbee_sdk_${ZIGBEE_ADD_ON_VERSION} --ncs-version ${TOOLCHAIN_VERSION} -- \
+            bash -c 'west init -m "http://github.com/nrfconnect/ncs-zigbee" --mr ${ZIGBEE_ADD_ON_VERSION} && west update -o=--depth=1 -n'
+
+      - name: Save SDK cache
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ github.workspace }}/nrfutil
+            ~/.nrfutil/bin
+            ~/ncs/toolchains
+            ~/ncs/zigbee_sdk_${{ env.ZIGBEE_ADD_ON_VERSION }}
+          key: ${{ steps.cache-sdk.outputs.cache-primary-key }}
+
+      - name: Build firmware
+        env:
+          NO_SETUP_ENV: 1
+        run: |
+          export ZEPHYR_BASE=~/ncs/zigbee_sdk_${ZIGBEE_ADD_ON_VERSION}/zephyr
+          ./nrfutil toolchain-manager launch --ncs-version ${TOOLCHAIN_VERSION} -- \
+            bash -c './zigbee_home firmware --workdir ./thermostat_aldes build --config ./thermostat_aldes/zigbee.yaml'
+
+      - name: Collect UF2
+        run: |
+          UF2=$(find ./thermostat_aldes -name zephyr.uf2 | head -n 1)
+          if [ -z "$UF2" ]; then echo "zephyr.uf2 introuvable"; exit 1; fi
+          mkdir -p out && cp "$UF2" out/thermostat_aldes.uf2
+          ls -l out
+
+      - name: Upload UF2
+        uses: actions/upload-artifact@v4
+        with:
+          name: thermostat_aldes_uf2
+          path: out/thermostat_aldes.uf2

@@ -1,0 +1,24 @@
+# Module Zigbee pour thermostat Aldes 35700023 (Seeed XIAO nRF52840)
+# Endpoint 1 = Bouton + (D1)   |   Endpoint 2 = Bouton - (D2)
+
+general:
+  board: xiao_ble        # bootloader UF2 Adafruit choisi automatiquement
+  device_name: thermostat_aldes
+  runevery: 10m
+  ncs:
+    sdk_version: v2.9.2
+
+board:
+  is_router: false       # sur pile : end device endormi
+  debug:
+    enabled: false       # pas de LED, pas de logs : economie de pile
+
+sensors:
+  - type: on_off         # Bouton +  -> broche D1 (P0.03)
+    pin:
+      port: 0
+      pin: 3
+  - type: on_off         # Bouton -  -> broche D2 (P0.28)
+    pin:
+      port: 0
+      pin: 28
