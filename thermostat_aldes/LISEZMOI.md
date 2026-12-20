@@ -15,15 +15,14 @@ Plus besoin de sequence avec pauses dans les scenarios.
 Automatique : chaque push sur la branche `thermostat-aldes` compile le firmware.
 Onglet Actions > "Firmware thermostat Aldes" > dernier run > Artifacts > thermostat_aldes_uf2.
 
-En local (si besoin) :
-1. Installer Go, VS Code et l'extension nRF Connect avec le SDK v2.9.2.
-2. `git clone -b thermostat-aldes https://github.com/anthopocket/zigbee_home.git`
-   (les fichiers types_on_off modifies sont deja dans templates/src)
-3. Depuis la racine du depot :
-   `go run ./cmd/zigbee_home --config ./thermostat_aldes/zigbee.yaml firmware --workdir ./thermostat_aldes build --only-generate`
-4. Ouvrir le dossier `thermostat_aldes` dans VS Code, extension nRF Connect,
-   "Create new build configuration", carte `xiao_ble`, puis Build.
-5. Recuperer `build/.../zephyr.uf2`.
+En local sur Windows, sans GitHub (WSL) :
+1. PowerShell en administrateur : `wsl --install`, redemarrer, creer l'utilisateur Ubuntu.
+2. Dans le terminal Ubuntu :
+   `git clone -b thermostat-aldes https://github.com/anthopocket/zigbee_home.git`
+   `cd zigbee_home`
+   `bash thermostat_aldes/build.sh`
+3. 1re fois : 20-30 min. Le fichier est copie dans `C:\Users\Public\thermostat_aldes.uf2`.
+4. Apres une modif (ex. ECRAN_ALLUME_MS) : relancer `bash thermostat_aldes/build.sh` (~2 min).
 
 ## 3. Flasher
 Piles debranchees. USB-C, double appui rapide sur RST : un lecteur s'ouvre.
